@@ -100,39 +100,61 @@ def target_path(payload: dict) -> Path | None:
     return path
 
 
-def resolve_excludes(requested: str | None) -> list[str]:
-    """CLI flag first, then the plugin option, then the env var.
+def _split_patterns(values: list[str]) -> list[str]:
+    """Flatten comma- and newline-separated globs into a clean list."""
+    patterns: list[str] = []
+    for value in values:
+        for item in (value or "").replace("\n", ",").split(","):
+            pattern = item.strip()
+            if pattern:
+                patterns.append(pattern)
+    return patterns
 
-    Each source is a comma- or newline-separated list of glob patterns. Like the
-    mode, the exclude list is never interpolated into hooks.json: Claude Code
-    exports a set plugin option as CLAUDE_PLUGIN_OPTION_<KEY>, and an unset one
-    simply falls through to the environment variable and then to no excludes.
+
+def resolve_excludes(requested: list[str] | None = None) -> list[str]:
+    """CLI flags first, then the plugin option, then the env var.
+
+    Each source is a comma- or newline-separated list of glob patterns, and the
+    first source carrying any pattern wins — so `--exclude` overrides an
+    inherited environment value exactly as `--mode` does. Like the mode, the
+    list is never interpolated into hooks.json: Claude Code exports a set plugin
+    option as CLAUDE_PLUGIN_OPTION_<KEY>, and an unset one simply falls through
+    to the environment variable and then to no excludes.
     """
-    for candidate in (
-        requested,
-        os.environ.get("CLAUDE_PLUGIN_OPTION_HOOK_EXCLUDE"),
-        os.environ.get("WATERMARKS_HOOK_EXCLUDE"),
+    for values in (
+        requested or [],
+        [os.environ.get("CLAUDE_PLUGIN_OPTION_HOOK_EXCLUDE") or ""],
+        [os.environ.get("WATERMARKS_HOOK_EXCLUDE") or ""],
     ):
-        raw = (candidate or "").strip()
-        if not raw:
-            continue
-        patterns = [item.strip() for item in raw.replace("\n", ",").split(",")]
-        return [pattern for pattern in patterns if pattern]
+        patterns = _split_patterns(values)
+        if patterns:
+            return patterns
     return []
 
 
-def is_excluded(path: Path, patterns: list[str]) -> bool:
+def is_excluded(path: Path, patterns: list[str], cwd: Path | None = None) -> bool:
     """True when *path* matches any glob in *patterns*.
 
     Both the native and POSIX spellings are compared, so the same pattern works
     whether the user wrote it with `~`, forward slashes, or Windows separators.
     A pattern whose `~user` prefix cannot be resolved is skipped instead of
     aborting the whole list, and the backslash spelling is tried as a second
-    interpretation without rewriting the native one.
+    interpretation without rewriting the native one. When *cwd* is given, the
+    path is also compared in its session-relative form, so `docs/internal/*`
+    excludes a file written there without the user repeating the absolute path.
     """
     if not patterns:
         return False
     targets = {str(path), path.as_posix()}
+    if cwd is not None:
+        for base in {cwd, Path(os.path.realpath(cwd))}:
+            try:
+                relative = path.relative_to(base)
+            except ValueError:
+                continue
+            targets.add(str(relative))
+            targets.add(relative.as_posix())
+
     for raw in patterns:
         spellings = [raw]
         alternate = raw.replace("\\", "/")
@@ -197,16 +219,43 @@ def run_check(path: Path) -> int:
     return EXIT_SHOW_MODEL
 
 
+def _clean_target(path: Path) -> Path:
+    """Return the regular file to rewrite, following a symlink if there is one.
+
+    ``os.replace`` swaps the directory entry it is handed, so replacing a
+    symlink would leave the file the editor actually wrote untouched and turn
+    the link into a regular file. The tool call already followed the link when
+    it wrote, so clean its target and keep the link where it is.
+    """
+    if not path.is_symlink():
+        return path
+    try:
+        target = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise OSError(f"refusing to clean symlink {path}: cannot resolve its target") from exc
+    if not target.is_file():
+        raise OSError(f"refusing to clean symlink {path}: {target} is not a regular file")
+    return target
+
+
 def run_clean(path: Path) -> int:
+    try:
+        target = _clean_target(path)
+    except OSError as exc:
+        eprint(f"watermarks-remover: {exc}")
+        return EXIT_HOOK_ERROR
+
     # Clean to a sibling temp file and swap only on a real difference: this
     # hook fires on every write, and rewriting identical bytes would churn
     # mtimes and retrigger file watchers on files that were already clean.
-    handle, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    # The temp file lives beside the target, not the link, so the rename stays
+    # on one filesystem and the link survives.
+    handle, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     os.close(handle)
     temp_path = Path(temp_name)
     try:
         proc = subprocess.run(
-            [sys.executable, str(CLEAN_FILE_PY), str(path), "-o", str(temp_path), "--json"],
+            [sys.executable, str(CLEAN_FILE_PY), str(target), "-o", str(temp_path), "--json"],
             capture_output=True,
             text=True,
             check=False,
@@ -241,7 +290,7 @@ def run_clean(path: Path) -> int:
             return EXIT_HOOK_ERROR
 
         residual = result.get("still_has_c2pa") or result.get("still_has_ai_metadata")
-        if temp_path.read_bytes() == path.read_bytes():
+        if temp_path.read_bytes() == target.read_bytes():  # NOSONAR
             if residual:
                 findings = result.get("post_findings") or []
                 detail = "; ".join(str(finding) for finding in findings) or _describe(result)
@@ -257,8 +306,11 @@ def run_clean(path: Path) -> int:
 
         # mkstemp creates the temp file 0600; without this the swap would strip
         # the original's permissions, silently de-executabling a script.
-        shutil.copymode(path, temp_path)
-        os.replace(temp_path, path)
+        # S8707: this path is the hook's contract — it is the file the tool
+        # just wrote, and following it is the point of the fix — so a
+        # "traversal" here is the intended target, not an escape.
+        shutil.copymode(target, temp_path)  # NOSONAR
+        os.replace(temp_path, target)  # NOSONAR
     finally:
         temp_path.unlink(missing_ok=True)
 
@@ -306,11 +358,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--exclude",
-        default=None,
+        action="append",
+        default=[],
+        metavar="GLOB",
         help=(
-            "Comma-separated glob patterns for paths this hook must ignore. Falls "
-            "back to CLAUDE_PLUGIN_OPTION_HOOK_EXCLUDE, then WATERMARKS_HOOK_EXCLUDE, "
-            "then no excludes."
+            "Glob pattern(s) of paths this hook must ignore; repeat the flag for "
+            "several patterns. Comma-separated lists also work. Overrides "
+            "CLAUDE_PLUGIN_OPTION_HOOK_EXCLUDE and WATERMARKS_HOOK_EXCLUDE, which "
+            "are comma- or newline-separated."
         ),
     )
     args = parser.parse_args(argv)
@@ -330,7 +385,11 @@ def main(argv: list[str] | None = None) -> int:
     path = target_path(payload)
     if path is None:
         return EXIT_QUIET
-    if is_excluded(path, resolve_excludes(args.exclude)):
+    cwd_raw = payload.get("cwd")
+    # Same fallback target_path uses, so relative patterns resolve against the
+    # directory the payload was written from.
+    cwd = Path(cwd_raw).expanduser() if isinstance(cwd_raw, str) and cwd_raw.strip() else Path.cwd()
+    if is_excluded(path, resolve_excludes(args.exclude), cwd=cwd):
         return EXIT_QUIET
     if not path.is_file():
         return EXIT_QUIET
