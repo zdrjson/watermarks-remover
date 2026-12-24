@@ -575,20 +575,120 @@ def _iter_tag_blocks(text, open_re, close_re):
     collected once with finditer and consumed by a forward pointer, so an
     unbounded run of unclosed opening tags costs one pass, not one rescan per
     opening tag.
+
+    For XML/HTML element start tags on str inputs (opening matches starting
+    with ``<`` that are not comments, declarations, or processing
+    instructions), the opening tag boundary is resolved with ``_find_tag_end``
+    so quoted ``>`` / ``/>`` attribute values are handled accurately, and
+    self-closing empty elements (``<tag .../>``) are skipped in linear time.
     """
     closes = list(close_re.finditer(text))
+    if not closes:
+        return
     ci = 0
-    last_end = 0
-    for om in open_re.finditer(text):
-        if om.start() < last_end:
-            continue
-        while ci < len(closes) and closes[ci].start() < om.end():
+    pos = 0
+    is_str = isinstance(text, str)
+    while True:
+        om = open_re.search(text, pos)
+        if om is None:
+            return
+        start = om.start()
+        if (
+            is_str
+            and text.startswith("<", start)
+            and not text.startswith(("<!--", "<?", "<!"), start)
+        ):
+            open_end = _find_tag_end(text, start)
+            if open_end <= start + 1 or text[open_end - 1] != ">":
+                pos = open_end
+                continue
+            if text[open_end - 2 : open_end] == "/>":
+                pos = open_end
+                continue
+        else:
+            open_end = om.end()
+        while ci < len(closes) and closes[ci].start() < open_end:
             ci += 1
         if ci >= len(closes):
             return
         cm = closes[ci]
-        yield om.start(), om.end(), cm.start(), cm.end()
+        yield start, open_end, cm.start(), cm.end()
+        pos = cm.end()
+
+
+def _xml_cdata_spans(text):
+    """Return the (start, end) spans of every complete CDATA section."""
+    spans = []
+    marker = b"<![CDATA[" if isinstance(text, (bytes, bytearray)) else "<![CDATA["
+    end_marker = b"]]>" if isinstance(text, (bytes, bytearray)) else "]]>"
+    pos = 0
+    while True:
+        start = text.find(marker, pos)
+        if start == -1:
+            return spans
+        end = text.find(end_marker, start + len(marker))
+        if end == -1:
+            spans.append((start, len(text)))
+            return spans
+        spans.append((start, end + len(end_marker)))
+        pos = end + len(end_marker)
+
+
+def _iter_xml_tag_blocks(text, open_re, close_re):
+    """Yield XML block spans while ignoring empty elements and CDATA text.
+
+    The markup-shaped :func:`_iter_tag_blocks` helper pairs the first closing
+    tag after any opening tag. That corrupts XML property parts with a
+    self-closing element or a literal closing-tag string inside CDATA: the
+    empty element would swallow the following siblings, and a CDATA `</name>`
+    would end the block early (#420).
+    """
+    self_closing = b"/>" if isinstance(text, (bytes, bytearray)) else "/>"
+    cdata_spans = _xml_cdata_spans(text)
+    closes = []
+    span_index = 0
+    for cm in close_re.finditer(text):
+        start = cm.start()
+        while span_index < len(cdata_spans) and cdata_spans[span_index][1] <= start:
+            span_index += 1
+        if span_index < len(cdata_spans) and cdata_spans[span_index][0] <= start:
+            continue
+        closes.append(cm)
+    ci = 0
+    last_end = 0
+    pos = 0
+    while True:
+        om = open_re.search(text, pos)
+        if om is None:
+            return
+        start = om.start()
+        if start < last_end:
+            pos = last_end
+            continue
+        if isinstance(text, str):
+            open_end = _find_tag_end(text, start)
+            if (
+                open_end <= start + 1
+                or text[open_end - 1] != ">"
+                or text[open_end - 2 : open_end] == self_closing
+            ):
+                pos = max(open_end, start + 1)
+                continue
+        else:
+            end_marker = b">"
+            end_idx = text.find(end_marker, start + 1)
+            open_end = len(text) if end_idx == -1 else end_idx + 1
+            if end_idx == -1 or text[open_end - 2 : open_end] == self_closing:
+                pos = max(open_end, start + 1)
+                continue
+        while ci < len(closes) and closes[ci].start() < open_end:
+            ci += 1
+        if ci >= len(closes):
+            return
+        cm = closes[ci]
+        yield start, open_end, cm.start(), cm.end()
         last_end = cm.end()
+        pos = cm.end()
 
 
 def _drop_tag_blocks(text, open_re, close_re):
@@ -1523,6 +1623,11 @@ _META_CONTENT_VALUE_RE = re.compile(
 )
 
 
+# Claude Artifact pages use this meta to control safe-area layout. The vendor
+# prefix is a namespace here, not a provenance mark.
+_LAYOUT_META_NAME = "claude:viewport-fit-sides"
+
+
 def _meta_tag_is_ai(tag: str) -> bool:
     """True when an HTML <meta> tag is evidence of a provenance mark.
 
@@ -1541,6 +1646,9 @@ def _meta_tag_is_ai(tag: str) -> bool:
     # Blanking is skipped only when the value is genuinely unterminated, and an
     # unterminated tag keeps the whole-tag scan.
     skeleton = _META_CONTENT_VALUE_RE.sub(r"\g<1>\g<2>\g<2>", tag)
+    # Blank only the known layout name, so the rest of the tag is still scanned.
+    if name.lower() == _LAYOUT_META_NAME:
+        skeleton = skeleton.replace(name, "", 1)
     if AI_META_NAME_RE.search(skeleton) or any(
         h.decode("ascii", "ignore").lower() in skeleton.lower() for h in AI_META_HINTS[:12]
     ):
@@ -1913,9 +2021,9 @@ def clean_html(text: str) -> tuple[str, list[str]]:
 # Opening/closing tag patterns for the linear block scans below. Kept as
 # separate open/close halves: the lazy ".*?</close>" form is quadratic when
 # many opening tags have no closing tag (see _iter_tag_blocks).
-_SVG_METADATA_OPEN_RE = re.compile(r"<metadata\b[^>]*>", re.I)
+_SVG_METADATA_OPEN_RE = re.compile(r"<metadata(?=[ \t\r\n\f/>])", re.I)
 _SVG_METADATA_CLOSE_RE = re.compile(r"</metadata\s*>", re.I)
-_SVG_XMPMETA_OPEN_RE = re.compile(r"<x:xmpmeta\b[^>]*>", re.I)
+_SVG_XMPMETA_OPEN_RE = re.compile(r"<x:xmpmeta(?=[ \t\r\n\f/>])", re.I)
 _SVG_XMPMETA_CLOSE_RE = re.compile(r"</x:xmpmeta\s*>", re.I)
 _SVG_COMMENT_OPEN_RE = re.compile(r"<!--")
 # HTML comment end tags are "-->" or "--!>" (CodeQL: bad HTML filtering
@@ -2209,9 +2317,9 @@ def clean_svg(data: bytes) -> tuple[bytes, list[str]]:
 # ---------------------------------------------------------------------------
 
 # Open/close tag halves for the linear metadata-block scans in clean_odt.
-_ODT_GENERATOR_OPEN_RE = re.compile(r"<meta:generator\b[^>]*>", re.I)
+_ODT_GENERATOR_OPEN_RE = re.compile(r"<meta:generator(?=[ \t\r\n\f/>])", re.I)
 _ODT_GENERATOR_CLOSE_RE = re.compile(r"</meta:generator\s*>", re.I)
-_DC_CREATOR_OPEN_RE = re.compile(r"<dc:creator\b[^>]*>", re.I)
+_DC_CREATOR_OPEN_RE = re.compile(r"<dc:creator(?=[ \t\r\n\f/>])", re.I)
 _DC_CREATOR_CLOSE_RE = re.compile(r"</dc:creator\s*>", re.I)
 
 DOCX_META_PARTS = (
@@ -2239,6 +2347,19 @@ DOCX_SCRUB_FIELDS = (
     ("Application", "Application"),
     ("Company", "Company"),
     ("Manager", "Manager"),
+)
+
+# Core properties cleared only under ``strip_all_metadata``: the document's own
+# title, revision bookkeeping and free-text status are not provenance, so the
+# default clean keeps them. Schema-validated date fields (``dcterms:created``,
+# ``dcterms:modified``, ``cp:lastPrinted``) stay out of this list on purpose:
+# blanking a value Word types as a date leaves schema-invalid XML it rejects,
+# the same reason ``AppVersion`` is excluded (#283).
+DOCX_STRIP_ALL_FIELDS = (
+    ("dc:title", "dc:title"),
+    ("cp:revision", "cp:revision"),
+    ("cp:contentStatus", "cp:contentStatus"),
+    ("dc:language", "dc:language"),
 )
 
 
@@ -2574,7 +2695,7 @@ def _scrub_docx_text(xml_text: str, *, normalize_spaces: bool = True) -> tuple[s
     """
     return _scrub_text_runs(
         xml_text,
-        re.compile(r"<w:t\b[^>]*>"),
+        re.compile(r"<w:t(?=[ \t\r\n\f/>])"),
         re.compile(r"</w:t>"),
         normalize_spaces=normalize_spaces,
     )
@@ -2583,7 +2704,10 @@ def _scrub_docx_text(xml_text: str, *, normalize_spaces: bool = True) -> tuple[s
 def _scrub_xlsx_text(xml_text: str, *, normalize_spaces: bool = True) -> tuple[str, int, int]:
     """Run Layer A over the ``<t>`` text elements of an XLSX part."""
     return _scrub_text_runs(
-        xml_text, re.compile(r"<t\b[^>]*>"), re.compile(r"</t>"), normalize_spaces=normalize_spaces
+        xml_text,
+        re.compile(r"<t(?=[ \t\r\n\f/>])"),
+        re.compile(r"</t>"),
+        normalize_spaces=normalize_spaces,
     )
 
 
@@ -2591,7 +2715,7 @@ def _scrub_pptx_text(xml_text: str, *, normalize_spaces: bool = True) -> tuple[s
     """Run Layer A over the ``<a:t>`` text elements of a PPTX part."""
     return _scrub_text_runs(
         xml_text,
-        re.compile(r"<a:t\b[^>]*>"),
+        re.compile(r"<a:t(?=[ \t\r\n\f/>])"),
         re.compile(r"</a:t>"),
         normalize_spaces=normalize_spaces,
     )
@@ -2613,7 +2737,7 @@ def _scrub_odt_text(xml_text: str, *, normalize_spaces: bool = True) -> tuple[st
     out = []
     last = 0
     for os_, oe, cs_, ce in _iter_tag_blocks(
-        xml_text, re.compile(r"<text:p\b[^>]*>"), re.compile(r"</text:p>")
+        xml_text, re.compile(r"<text:p(?=[ \t\r\n\f/>])"), re.compile(r"</text:p>")
     ):
         open_tag = xml_text[os_:oe]
         inner = xml_text[oe:cs_]
@@ -2675,7 +2799,7 @@ def _inspect_odt_text(xml_text: str) -> tuple[int, list[dict]]:
     total = 0
     hits: list[dict] = []
     for _, oe, cs_, _ in _iter_tag_blocks(
-        xml_text, re.compile(r"<text:p\b[^>]*>"), re.compile(r"</text:p>")
+        xml_text, re.compile(r"<text:p(?=[ \t\r\n\f/>])"), re.compile(r"</text:p>")
     ):
         for segment in re.split(r"(<[^>]+>)", xml_text[oe:cs_]):
             if not segment or segment.startswith("<"):
@@ -2726,15 +2850,15 @@ def _inspect_container_body_layer_a(
                 text = _read_zip_member(zf, info, budget).decode("utf-8", errors="replace")
                 if fmt == "docx":
                     total, hits = _inspect_text_runs(
-                        text, re.compile(r"<w:t\b[^>]*>"), re.compile(r"</w:t>")
+                        text, re.compile(r"<w:t(?=[ \t\r\n\f/>])"), re.compile(r"</w:t>")
                     )
                 elif fmt == "xlsx":
                     total, hits = _inspect_text_runs(
-                        text, re.compile(r"<t\b[^>]*>"), re.compile(r"</t>")
+                        text, re.compile(r"<t(?=[ \t\r\n\f/>])"), re.compile(r"</t>")
                     )
                 elif fmt == "pptx":
                     total, hits = _inspect_text_runs(
-                        text, re.compile(r"<a:t\b[^>]*>"), re.compile(r"</a:t>")
+                        text, re.compile(r"<a:t(?=[ \t\r\n\f/>])"), re.compile(r"</a:t>")
                     )
                 else:  # odt
                     total, hits = _inspect_odt_text(text)
@@ -2805,12 +2929,12 @@ def _prune_odt_manifest_entries(raw: bytes, dropped: set[str]) -> tuple[bytes, i
 
     def _full_path(tag: str) -> str:
         # Same single/double-quote tolerance as _target_attr (#130).
-        m = re.search(r"\bfull-path\s*=\s*([\"'])(.*?)\1", tag, re.I)
+        m = re.search(r"\smanifest:full-path\s*=\s*([\"'])(.*?)\1", tag, re.I)
         return m.group(2) if m else ""
 
     def _drop(m: re.Match[str]) -> str:
         tag = m.group(0)
-        path = posixpath.normpath(_full_path(tag).lstrip("/"))
+        path = posixpath.normpath(_decode_xml_entities(_full_path(tag)).lstrip("/"))
         if path in ("", "."):
             return tag  # package root — never pruned
         if path in dropped:
@@ -2836,12 +2960,26 @@ def _prune_opf_manifest(raw: bytes, opf_name: str, dropped: set[str]) -> tuple[b
     removed_ids: set[str] = set()
 
     def _attr(tag: str, name: str) -> str:
-        m = re.search(rf'\b{name}\s*=\s*"([^"]*)"', tag, re.I)
-        return m.group(1) if m else ""
+        # XML allows single- or double-quoted attribute values; matching only
+        # double quotes reads a single-quoted href/id/idref as empty, so the
+        # dropped part's <item> and <itemref> survive and dangle (#130's
+        # relationship pruner had the same bug).
+        # Scan the attributes in order instead of searching the raw tag text:
+        # each quoted value is consumed whole, so text that merely looks like
+        # an attribute inside another value (data-note="x href='a.bin'") never
+        # matches, and a full-name comparison keeps a prefixed attribute
+        # (ext:href) from winning the leftmost match over the real one.
+        for m in re.finditer(r"([\w:.-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", tag):
+            if m.group(1).lower() == name.lower():
+                return m.group(2) if m.group(2) is not None else m.group(3)
+        return ""
 
     def _drop_item(m: re.Match[str]) -> str:
         tag = m.group(0)
-        href = _attr(tag, "href")
+        # Decode entities before resolving: an XML-escaped href (misc/a&amp;b.bin)
+        # names the same part as the archive member (misc/a&b.bin), the way the
+        # relationship pruner decodes targets (#394).
+        href = _decode_xml_entities(_attr(tag, "href"))
         if not href:
             return tag
         resolved = posixpath.normpath(posixpath.join(base, href))
@@ -2869,7 +3007,12 @@ def _prune_opf_manifest(raw: bytes, opf_name: str, dropped: set[str]) -> tuple[b
 
 
 def _scrub_ooxml_zip(
-    data: bytes, fmt: str, *, also_layer_a_text: bool = True, normalize_spaces: bool = True
+    data: bytes,
+    fmt: str,
+    *,
+    also_layer_a_text: bool = True,
+    normalize_spaces: bool = True,
+    strip_all_metadata: bool = False,
 ) -> tuple[bytes, list[str]]:
     """Scrub provenance and Layer-A carriers from an OOXML zip container.
 
@@ -2877,7 +3020,9 @@ def _scrub_ooxml_zip(
     customXml, Content_Types overrides) are scrubbed or dropped, embedded media
     under ``word``/``xl``/``ppt`` are cleaned, and text runs are Layer-A scrubbed
     when requested. Binary docProps members (e.g. the thumbnail) are kept
-    byte-safe. Returns the rewritten bytes and a list of human-readable actions.
+    byte-safe. With ``strip_all_metadata`` the document's own core properties
+    (title, revision, status, language) are blanked too. Returns
+    the rewritten bytes and a list of human-readable actions.
     """
     actions: list[str] = []
     budget = [0]
@@ -2951,13 +3096,16 @@ def _scrub_ooxml_zip(
                     continue
                 text = raw.decode("utf-8", errors="replace")
                 new = text
-                for tag, label in DOCX_SCRUB_FIELDS:
-                    open_re = re.compile(rf"<{tag}\b[^>]*>", re.I)
+                scrub_fields = DOCX_SCRUB_FIELDS
+                if strip_all_metadata:
+                    scrub_fields = DOCX_SCRUB_FIELDS + DOCX_STRIP_ALL_FIELDS
+                for tag, label in scrub_fields:
+                    open_re = re.compile(rf"<{tag}(?=[ \t\r\n\f/>])", re.I)
                     close_re = re.compile(rf"</{tag}>", re.I)
                     out = []
                     last = 0
                     n = 0
-                    for os_, oe, cs_, ce in _iter_tag_blocks(new, open_re, close_re):
+                    for os_, oe, cs_, ce in _iter_xml_tag_blocks(new, open_re, close_re):
                         out.append(new[last:os_])
                         out.append(new[os_:oe] + new[cs_:ce])
                         last = ce
@@ -3046,35 +3194,50 @@ def _scrub_ooxml_zip(
 
 
 def clean_docx(
-    data: bytes, *, also_layer_a_text: bool = True, normalize_spaces: bool = True
+    data: bytes,
+    *,
+    also_layer_a_text: bool = True,
+    normalize_spaces: bool = True,
+    strip_all_metadata: bool = False,
 ) -> tuple[bytes, list[str]]:
     return _scrub_ooxml_zip(
         data,
         "docx",
         also_layer_a_text=also_layer_a_text,
         normalize_spaces=normalize_spaces,
+        strip_all_metadata=strip_all_metadata,
     )
 
 
 def clean_xlsx(
-    data: bytes, *, also_layer_a_text: bool = True, normalize_spaces: bool = True
+    data: bytes,
+    *,
+    also_layer_a_text: bool = True,
+    normalize_spaces: bool = True,
+    strip_all_metadata: bool = False,
 ) -> tuple[bytes, list[str]]:
     return _scrub_ooxml_zip(
         data,
         "xlsx",
         also_layer_a_text=also_layer_a_text,
         normalize_spaces=normalize_spaces,
+        strip_all_metadata=strip_all_metadata,
     )
 
 
 def clean_pptx(
-    data: bytes, *, also_layer_a_text: bool = True, normalize_spaces: bool = True
+    data: bytes,
+    *,
+    also_layer_a_text: bool = True,
+    normalize_spaces: bool = True,
+    strip_all_metadata: bool = False,
 ) -> tuple[bytes, list[str]]:
     return _scrub_ooxml_zip(
         data,
         "pptx",
         also_layer_a_text=also_layer_a_text,
         normalize_spaces=normalize_spaces,
+        strip_all_metadata=strip_all_metadata,
     )
 
 
@@ -3310,10 +3473,10 @@ def inspect_epub(data: bytes) -> tuple[bool, bool, list[str], dict]:
 
 
 # Open/close tag halves for the linear OPF scans in _scrub_epub_opf.
-_OPF_META_OPEN_RE = re.compile(r"<meta\b[^>]*>", re.I)
+_OPF_META_OPEN_RE = re.compile(r"<meta(?=[ \t\r\n\f/>])", re.I)
 _OPF_META_CLOSE_RE = re.compile(r"</meta\s*>", re.I)
 _DC_FIELDS_OPEN_RE = re.compile(
-    r"<(dc:(?:creator|contributor|publisher|description|rights|source))\b[^>]*>",
+    r"<(dc:(?:creator|contributor|publisher|description|rights|source))(?=[ \t\r\n\f/>])",
     re.I,
 )
 _DC_FIELDS_CLOSE_RE = re.compile(
@@ -3356,24 +3519,36 @@ def _scrub_epub_opf(text: str) -> tuple[str, list[str]]:
     for m in re.finditer(_DC_FIELDS_CLOSE_RE, new):
         dc_closes.setdefault(m.group(1), []).append(m)
     ptr: dict[str, int] = {name: 0 for name in dc_closes}
-    for om in re.finditer(_DC_FIELDS_OPEN_RE, new):
-        name = om.group(1)
-        if om.start() < last:
+    pos = 0
+    while dc_closes:
+        om = _DC_FIELDS_OPEN_RE.search(new, pos)
+        if om is None:
+            break
+        start = om.start()
+        open_end = _find_tag_end(new, start)
+        if open_end <= start + 1 or new[open_end - 1] != ">":
+            pos = open_end
             continue
+        if new[open_end - 2 : open_end] == "/>":
+            pos = open_end
+            continue
+        name = om.group(1)
         closes = dc_closes.get(name, ())
         i = ptr.get(name, 0)
-        while i < len(closes) and closes[i].start() < om.end():
+        while i < len(closes) and closes[i].start() < open_end:
             i += 1
         ptr[name] = i
         if i >= len(closes):
+            pos = open_end
             continue  # no same-name close - block never matches (kept)
         cm = closes[i]
-        block = new[om.start() : cm.end()]
+        block = new[start : cm.end()]
         if AI_META_NAME_RE.search(block):
-            out.append(new[last : om.start()])
+            out.append(new[last:start])
             out.append(f"<{name}/>")
             last = cm.end()
             actions.append(f"scrub {name} (AI vendor name)")
+        pos = cm.end()
     if last:
         out.append(new[last:])
         new = "".join(out)
@@ -4832,6 +5007,7 @@ def clean_container(
     deep_images: str = "auto",
     normalize_spaces: bool = True,
     clean_attachments: str = DEFAULT_CLEAN_ATTACHMENTS,
+    strip_all_metadata: bool = False,
     _depth: int = 0,
 ) -> dict[str, Any]:
     """Clean container metadata; optionally Layer-A scrub text bodies for md/html.
@@ -4840,6 +5016,11 @@ def clean_container(
     matters for ``--in-place`` flows where *path* is a ``.bak`` copy whose
     suffix would otherwise make markdown/HTML (which have no magic bytes)
     classify as ``unknown``.
+
+    ``strip_all_metadata`` clears the document's own core properties in OOXML
+    packages (title, revision, status, language) in addition to
+    the provenance fields that are always removed. It is off by default so a
+    normal clean keeps a document's title.
     """
     from text_unicode import clean_text  # local import to avoid cycles
 
@@ -4869,17 +5050,26 @@ def clean_container(
         meta.update(meta_extra)
     elif fmt == "docx":
         cleaned, actions = clean_docx(
-            data, also_layer_a_text=also_layer_a_text, normalize_spaces=normalize_spaces
+            data,
+            also_layer_a_text=also_layer_a_text,
+            normalize_spaces=normalize_spaces,
+            strip_all_metadata=strip_all_metadata,
         )
         safe_write_bytes(dest, cleaned)
     elif fmt == "xlsx":
         cleaned, actions = clean_xlsx(
-            data, also_layer_a_text=also_layer_a_text, normalize_spaces=normalize_spaces
+            data,
+            also_layer_a_text=also_layer_a_text,
+            normalize_spaces=normalize_spaces,
+            strip_all_metadata=strip_all_metadata,
         )
         safe_write_bytes(dest, cleaned)
     elif fmt == "pptx":
         cleaned, actions = clean_pptx(
-            data, also_layer_a_text=also_layer_a_text, normalize_spaces=normalize_spaces
+            data,
+            also_layer_a_text=also_layer_a_text,
+            normalize_spaces=normalize_spaces,
+            strip_all_metadata=strip_all_metadata,
         )
         safe_write_bytes(dest, cleaned)
     elif fmt == "odt":

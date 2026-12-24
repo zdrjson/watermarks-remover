@@ -55,6 +55,10 @@ posts.md
 *.cleaned.*
 *.bak
 
+# Human baseline corpus (built by fetch_human_corpus.py)
+benchmarks/corpus-human/
+.gutenberg-cache/
+
 # ---- fork additions: keep this block last (auto-re-appended by sync on conflicts) ----
 !/gui/
 !/gui/**
