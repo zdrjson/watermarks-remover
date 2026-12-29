@@ -616,45 +616,70 @@ def _iter_tag_blocks(text, open_re, close_re):
         pos = cm.end()
 
 
-def _xml_cdata_spans(text):
-    """Return the (start, end) spans of every complete CDATA section."""
+def _xml_ignored_spans(text):
+    """Return (start, end) spans for XML CDATA sections, comments, and PIs."""
+    is_bytes = isinstance(text, (bytes, bytearray))
+    lt = b"<" if is_bytes else "<"
+    cdata_open = b"<![CDATA[" if is_bytes else "<![CDATA["
+    cdata_close = b"]]>" if is_bytes else "]]>"
+    comment_open = b"<!--" if is_bytes else "<!--"
+    comment_close = b"-->" if is_bytes else "-->"
+    pi_open = b"<?" if is_bytes else "<?"
+    pi_close = b"?>" if is_bytes else "?>"
     spans = []
-    marker = b"<![CDATA[" if isinstance(text, (bytes, bytearray)) else "<![CDATA["
-    end_marker = b"]]>" if isinstance(text, (bytes, bytearray)) else "]]>"
     pos = 0
-    while True:
-        start = text.find(marker, pos)
+    n = len(text)
+    while pos < n:
+        start = text.find(lt, pos)
         if start == -1:
             return spans
-        end = text.find(end_marker, start + len(marker))
-        if end == -1:
-            spans.append((start, len(text)))
-            return spans
-        spans.append((start, end + len(end_marker)))
-        pos = end + len(end_marker)
+        if text.startswith(cdata_open, start):
+            end = text.find(cdata_close, start + len(cdata_open))
+            if end == -1:
+                spans.append((start, n))
+                return spans
+            spans.append((start, end + len(cdata_close)))
+            pos = end + len(cdata_close)
+        elif text.startswith(comment_open, start):
+            end = text.find(comment_close, start + len(comment_open))
+            if end == -1:
+                spans.append((start, n))
+                return spans
+            spans.append((start, end + len(comment_close)))
+            pos = end + len(comment_close)
+        elif text.startswith(pi_open, start):
+            end = text.find(pi_close, start + len(pi_open))
+            if end == -1:
+                spans.append((start, n))
+                return spans
+            spans.append((start, end + len(pi_close)))
+            pos = end + len(pi_close)
+        else:
+            pos = start + 1
+    return spans
 
 
 def _iter_xml_tag_blocks(text, open_re, close_re):
-    """Yield XML block spans while ignoring empty elements and CDATA text.
+    """Yield XML block spans while ignoring empty elements, CDATA, comments, and PIs.
 
     The markup-shaped :func:`_iter_tag_blocks` helper pairs the first closing
     tag after any opening tag. That corrupts XML property parts with a
-    self-closing element or a literal closing-tag string inside CDATA: the
-    empty element would swallow the following siblings, and a CDATA `</name>`
-    would end the block early (#420).
+    self-closing element or a literal tag string inside CDATA, comments, or
+    processing instructions (#420).
     """
     self_closing = b"/>" if isinstance(text, (bytes, bytearray)) else "/>"
-    cdata_spans = _xml_cdata_spans(text)
+    ignored_spans = _xml_ignored_spans(text)
     closes = []
     span_index = 0
     for cm in close_re.finditer(text):
         start = cm.start()
-        while span_index < len(cdata_spans) and cdata_spans[span_index][1] <= start:
+        while span_index < len(ignored_spans) and ignored_spans[span_index][1] <= start:
             span_index += 1
-        if span_index < len(cdata_spans) and cdata_spans[span_index][0] <= start:
+        if span_index < len(ignored_spans) and ignored_spans[span_index][0] <= start:
             continue
         closes.append(cm)
     ci = 0
+    open_span_index = 0
     last_end = 0
     pos = 0
     while True:
@@ -664,6 +689,11 @@ def _iter_xml_tag_blocks(text, open_re, close_re):
         start = om.start()
         if start < last_end:
             pos = last_end
+            continue
+        while open_span_index < len(ignored_spans) and ignored_spans[open_span_index][1] <= start:
+            open_span_index += 1
+        if open_span_index < len(ignored_spans) and ignored_spans[open_span_index][0] <= start:
+            pos = ignored_spans[open_span_index][1]
             continue
         if isinstance(text, str):
             open_end = _find_tag_end(text, start)
@@ -915,6 +945,15 @@ def inspect_markdown(text: str) -> tuple[bool, bool, list[str], dict]:
 
     c2pa = uri_c2pa or any("c2pa" in f.lower() or "content" in f.lower() for f in findings)
     return c2pa, has_ai, findings, {"has_frontmatter": has_fm, "keys": keys}
+
+
+def _layer_a_text_action(stats: dict) -> str:
+    """Action line for a Layer A pass over a whole text document."""
+    from text_unicode import describe_zwsp_joins  # local import to avoid cycles
+
+    action = f"layer A text: removed={stats['removed_count']} replaced={stats['replaced_count']}"
+    joins = describe_zwsp_joins(stats)
+    return f"{action}; {joins}" if joins else action
 
 
 def clean_markdown(text: str) -> tuple[str, list[str]]:
@@ -5091,9 +5130,7 @@ def clean_container(
         if also_layer_a_text:
             text2, stats = clean_text(text, normalize_spaces=normalize_spaces)
             if stats["removed_count"] or stats["replaced_count"]:
-                actions.append(
-                    f"layer A text: removed={stats['removed_count']} replaced={stats['replaced_count']}"
-                )
+                actions.append(_layer_a_text_action(stats))
                 text = text2
         safe_write_text(dest, text, bom=has_bom)
     elif fmt == "markdown":
@@ -5102,9 +5139,7 @@ def clean_container(
         if also_layer_a_text:
             text2, stats = clean_text(text, normalize_spaces=normalize_spaces)
             if stats["removed_count"] or stats["replaced_count"]:
-                actions.append(
-                    f"layer A text: removed={stats['removed_count']} replaced={stats['replaced_count']}"
-                )
+                actions.append(_layer_a_text_action(stats))
                 text = text2
         safe_write_text(dest, text, bom=has_bom)
     elif fmt == "latex":
@@ -5113,9 +5148,7 @@ def clean_container(
         if also_layer_a_text:
             text2, stats = clean_text(text, normalize_spaces=normalize_spaces)
             if stats["removed_count"] or stats["replaced_count"]:
-                actions.append(
-                    f"layer A text: removed={stats['removed_count']} replaced={stats['replaced_count']}"
-                )
+                actions.append(_layer_a_text_action(stats))
                 text = text2
         safe_write_text(dest, text, bom=has_bom)
     else:
